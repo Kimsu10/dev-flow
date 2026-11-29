@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { onBeforeUnmount, onMounted, ref } from 'vue'
+import { nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import { api, auth } from '../../auth'
 import type { AiDraft } from '../../types/ai'
@@ -10,6 +10,10 @@ import TrialImageComposer from './TrialImageComposer.vue'
 const router = useRouter()
 const question = ref(''), busy = ref(false), error = ref('')
 const categories = ref<Category[]>([]), categoryId = ref<number | null>(null)
+const loadingCategories = ref(false)
+const addingCategory = ref(false), savingCategory = ref(false), categoryMessage = ref('')
+const categoryName = ref(''), categoryNameInput = ref<HTMLInputElement>()
+const categoryAddButton = ref<HTMLButtonElement>()
 const isTrial = auth.user?.role === 'USER'
 const imageComposer = ref<InstanceType<typeof TrialImageComposer>>()
 const imageBusy = ref(false)
@@ -24,6 +28,8 @@ function setTheme(value: 'dark' | 'light') {
 const controller = new AbortController()
 onBeforeUnmount(() => controller.abort())
 async function loadCategories() {
+  if (loadingCategories.value || savingCategory.value) return
+  loadingCategories.value = true
   error.value = ''
   try {
     if (isTrial) {
@@ -32,10 +38,49 @@ async function loadCategories() {
     } else categories.value = await api<Category[]>('/categories', 'GET', undefined, controller.signal)
   }
   catch { if (!controller.signal.aborted) error.value = '카테고리를 불러오지 못했습니다. 다시 시도해 주세요.' }
+  finally { loadingCategories.value = false }
 }
 onMounted(loadCategories)
+async function openCategory() {
+  if (auth.user?.role !== 'ADMIN') {
+    categoryMessage.value = '관리자만 추가 가능합니다. 관리자에게 문의주세요'
+    return
+  }
+  addingCategory.value = true
+  await nextTick()
+  categoryNameInput.value?.focus()
+}
+async function closeCategory() {
+  addingCategory.value = false
+  categoryName.value = ''
+  categoryMessage.value = ''
+  await nextTick()
+  categoryAddButton.value?.focus()
+}
+async function createCategory() {
+  const name = categoryName.value.trim()
+  if (auth.user?.role !== 'ADMIN' || loadingCategories.value || savingCategory.value || busy.value || !name) return
+  savingCategory.value = true
+  categoryMessage.value = ''
+  try {
+    const category = await api<Category>('/admin/categories', 'POST', { name }, controller.signal)
+    if (controller.signal.aborted) return
+    categories.value.push(category)
+    categoryId.value = category.id
+    await closeCategory()
+  } catch (cause) {
+    if (!controller.signal.aborted) categoryMessage.value = cause instanceof Error ? cause.message : '카테고리를 추가하지 못했습니다.'
+  } finally {
+    savingCategory.value = false
+  }
+}
+function createCategoryFromKeyboard(event: KeyboardEvent) {
+  if (event.isComposing) return
+  event.preventDefault()
+  void createCategory()
+}
 async function publish() {
-  if (busy.value || imageBusy.value || !question.value.trim() || !categoryId.value) return
+  if (busy.value || savingCategory.value || imageBusy.value || !question.value.trim() || !categoryId.value) return
   busy.value = true; error.value = ''
   let signal = AbortSignal.any([controller.signal, AbortSignal.timeout(120000)])
   try {
@@ -94,8 +139,15 @@ async function publish() {
     <div class="home-ai-actions">
       <label for="home-ai-category">카테고리</label>
       <select id="home-ai-category" v-model="categoryId" required :disabled="busy"><option :value="null" disabled>카테고리 선택</option><option v-for="category in categories" :key="category.id" :value="category.id">{{ category.name }}</option></select>
+      <button v-if="!addingCategory" ref="categoryAddButton" class="home-ai-category-add" type="button" aria-label="카테고리 추가" :disabled="busy" @click="openCategory">+</button>
+      <template v-else>
+        <input ref="categoryNameInput" v-model="categoryName" class="home-ai-category-name" aria-label="카테고리 이름" placeholder="카테고리 이름" maxlength="100" :disabled="busy || savingCategory" @keydown.enter="createCategoryFromKeyboard" @keydown.esc.prevent="closeCategory" />
+        <button type="button" :disabled="busy || loadingCategories || savingCategory || !categoryName.trim()" @click="createCategory">{{ savingCategory ? '저장 중…' : '추가' }}</button>
+        <button type="button" :disabled="savingCategory" @click="closeCategory">취소</button>
+      </template>
+      <span v-if="categoryMessage" class="home-ai-category-message" role="alert">{{ categoryMessage }}</span>
       <button v-if="!categories.length" type="button" :disabled="busy" @click="loadCategories">카테고리 다시 불러오기</button>
-      <button class="ai-publish-button" type="submit" :disabled="busy || imageBusy || !question.trim() || !categoryId"><span aria-hidden="true">↵ </span>{{ busy ? 'AI 글 작성 및 발행 중…' : 'AI 글 발행' }}</button>
+      <button class="ai-publish-button" type="submit" :disabled="busy || savingCategory || imageBusy || !question.trim() || !categoryId">{{ busy ? 'AI 글 작성 및 발행 중…' : 'AI 글 발행' }}</button>
     </div>
     <p v-if="busy" class="terminal-status" role="status">요청에 맞춰 글을 작성하고 있습니다. 필요한 경우 외부 자료를 참고합니다.</p>
     <p v-if="error" class="terminal-error" role="alert">{{ error }}</p>
@@ -127,6 +179,11 @@ select { min-width: 0; max-width: 100%; min-height: 44px; padding: 10px; border:
 .home-ai-publisher button:focus-visible, select:focus-visible { outline: 2px solid var(--terminal-green); outline-offset: 3px; }
 .terminal-status { margin: 18px 0 0; color: var(--terminal-muted); font-size: 11px; line-height: 1.7; }
 .terminal-status span { color: var(--terminal-green); margin-right: 6px; }
+.home-ai-publisher .home-ai-category-add { width: 44px; padding: 0; font-size: 22px; }
+.home-ai-actions label[for="home-ai-category"] { font-weight: 700; }
+.home-ai-publisher .home-ai-category-add:hover:not(:disabled) { background: var(--terminal-green); border-color: var(--terminal-green); color: var(--terminal-button-text); }
+.home-ai-category-name { box-sizing: border-box; min-height: 44px; max-width: 100%; padding: 10px; border: 1px solid var(--terminal-control-border); border-radius: 6px; background: var(--terminal-panel); color: var(--terminal-text); font: inherit; }
+.home-ai-category-message { color: var(--terminal-error-text); }
 .terminal-error { padding: 12px; margin: 14px 0 0; border-left: 2px solid var(--terminal-error-border); background: var(--terminal-error-bg); color: var(--terminal-error-text); font-size: 13px; line-height: 1.7; overflow-wrap: anywhere; }
 .home-ai-publisher[data-theme="light"] { --terminal-green: #215b3c; --terminal-bg: #ffffff; --terminal-panel: #f1f5f3; --terminal-input-bg: #f8faf9; --terminal-text: #1b2b23; --terminal-border: #cbd7d0; --terminal-control-border: #a7bab0; --terminal-muted: #4e6257; --terminal-placeholder: #60756a; --terminal-warning: #784b0b; --terminal-focus: #215b3c29; --terminal-button-text: #ffffff; --terminal-hover: #17452d; --terminal-disabled-bg: #e1e9e4; --terminal-error-border: #b83232; --terminal-error-bg: #fff0f0; --terminal-error-text: #8c2222; --terminal-scheme: light; }
 .terminal-theme-controls { display: flex; gap: 4px; flex: none; }

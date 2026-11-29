@@ -48,6 +48,19 @@ it('restores light mode and can switch even when browser storage rejects writes'
   host.querySelector<HTMLButtonElement>('[aria-label="다크 모드"]')!.click(); await nextTick()
   expect(host.querySelector('form')?.getAttribute('data-theme')).toBe('dark')
 })
+it('creates and selects a category for an administrator without publishing', async () => {
+  const { host } = await mount()
+  vi.mocked(api).mockResolvedValueOnce({ id: 26, name: '새 카테고리' })
+  host.querySelector<HTMLButtonElement>('button[aria-label="카테고리 추가"]')!.click()
+  await nextTick()
+  const name = host.querySelector<HTMLInputElement>('input[aria-label="카테고리 이름"]')!
+  name.value = '  새 카테고리  '
+  name.dispatchEvent(new Event('input'))
+  name.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', cancelable: true }))
+  await vi.waitFor(() => expect(host.querySelector('select')?.value).toBe('26'))
+  expect(api).toHaveBeenCalledWith('/admin/categories', 'POST', { name: '새 카테고리' }, expect.any(AbortSignal))
+  expect(vi.mocked(api).mock.calls.map(([path]) => path)).toEqual(['/categories', '/admin/categories'])
+})
 it.each([{ sources: draft.sources }, { sources: [] }])('publishes with optional sources, retaining the question and category (%j)', async ({ sources }) => {
   vi.mocked(api).mockImplementation(async path => path === '/categories' ? [{ id: 25, name: 'Spring Boot' }] : path === '/admin/ai-drafts' ? { ...draft, sources } : { id: 123 })
   const { host, router } = await mount()
@@ -66,6 +79,10 @@ it('shows the server trial model and only the trial category, and uses the user 
   expect(host.textContent).toContain('테스트 사용자는 가장 저렴한 gpt-6-luna로 고정됩니다.')
   expect(host.querySelector('textarea')?.maxLength).toBe(1000)
   expect([...host.querySelectorAll('option')].map(o => o.textContent)).toEqual(['카테고리 선택', '체험용'])
+  host.querySelector<HTMLButtonElement>('button[aria-label="카테고리 추가"]')!.click()
+  await nextTick()
+  expect(host.querySelector('.home-ai-category-message')?.textContent).toBe('관리자만 추가 가능합니다. 관리자에게 문의주세요')
+  expect(host.querySelector('input[aria-label="카테고리 이름"]')).toBeNull()
   host.querySelector('form')!.dispatchEvent(new Event('submit', { cancelable: true }))
   await vi.waitFor(() => expect(router.currentRoute.value.path).toBe('/posts/123'))
   expect(api).toHaveBeenCalledWith('/user/ai-posts', 'POST', { question: draft.question, publicQuestionAccepted: true }, expect.any(AbortSignal))
