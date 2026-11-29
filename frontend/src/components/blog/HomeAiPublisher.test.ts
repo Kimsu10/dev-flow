@@ -59,7 +59,9 @@ it.each([{ sources: draft.sources }, { sources: [] }])('publishes with optional 
 })
 it('shows the server trial model and only the trial category, and uses the user publication endpoint', async () => {
   auth.user!.role = 'USER'
-  vi.mocked(api).mockImplementation(async path => path === '/user/ai-policy' ? { category: { id: 25, name: '체험용' }, model: 'gpt-6-luna', maxQuestionLength: 1000 } : { id: 123 })
+  vi.mocked(api).mockImplementation(async path => path === '/user/ai-policy' ? { category: { id: 25, name: '체험용' }, model: 'gpt-6-luna', maxQuestionLength: 1000 }
+    : path === '/user/ai-images/policy' ? { dailyRequests: 5, used: 0 }
+    : path === '/user/ai-images/automatic' ? { image: null } : { id: 123 })
   const { host, router } = await mount()
   expect(host.textContent).toContain('테스트 사용자는 가장 저렴한 gpt-6-luna로 고정됩니다.')
   expect(host.querySelector('textarea')?.maxLength).toBe(1000)
@@ -67,6 +69,7 @@ it('shows the server trial model and only the trial category, and uses the user 
   host.querySelector('form')!.dispatchEvent(new Event('submit', { cancelable: true }))
   await vi.waitFor(() => expect(router.currentRoute.value.path).toBe('/posts/123'))
   expect(api).toHaveBeenCalledWith('/user/ai-posts', 'POST', { question: draft.question, publicQuestionAccepted: true }, expect.any(AbortSignal))
+  expect(api).toHaveBeenCalledWith('/user/ai-images/automatic', 'POST', { question: draft.question, publicQuestionAccepted: true }, expect.any(AbortSignal))
   expect(vi.mocked(api).mock.calls.some(([path]) => path.startsWith('/admin'))).toBe(false)
 })
 it('rejects unsafe source metadata and retains the input after failure', async () => {

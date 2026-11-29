@@ -27,13 +27,14 @@ export function usePendingImages(markdown: Ref<string>, owner: number | string) 
   const previews = ref<Record<string, string>>({}), warning = ref('')
   const key = (id: string) => `${owner}:${id}`
   const previewSource = computed(() => markdown.value.replace(pattern, (url, id) => previews.value[id] || url))
-  async function stage(file: File) {
+  async function stageGenerated(file: File, id: string) {
     if (pendingImageIds(markdown.value).length >= 10) throw new Error('한 번에 이미지 10개까지 첨부할 수 있습니다.')
-    const id = crypto.randomUUID()
+    if (!/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(id)) throw new Error('이미지 ID를 확인하세요.')
     await stored(key(id), 'readwrite', file)
     previews.value = { ...previews.value, [id]: await dataUrl(file) }
     return { url: prefix + id, alt: file.name }
   }
+  async function stage(file: File) { return stageGenerated(file, crypto.randomUUID()) }
   watch(markdown, async source => {
     for (const id of pendingImageIds(source)) {
       if (previews.value[id]) continue
@@ -61,5 +62,6 @@ export function usePendingImages(markdown: Ref<string>, owner: number | string) 
   async function clear(ids: string[]) {
     await Promise.all(ids.map(id => stored(key(id), 'readwrite')))
   }
-  return { stage, previewSource, warning, form, clear }
+  const previewUrl = (id: string) => previews.value[id] || ''
+  return { stage, stageGenerated, previewSource, previewUrl, warning, form, clear }
 }

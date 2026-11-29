@@ -44,6 +44,11 @@ public class PostImageService {
         }
         // Database checks, ownership and optimistic locking happen before any S3 writes.
         var saved=id==null?posts.create(post,actor):posts.update(id,post,actor);
+        attach(saved,post.contentMarkdown(),data);
+        return posts.find(saved.id(),actor);
+    }
+    @Transactional(propagation=org.springframework.transaction.annotation.Propagation.MANDATORY)
+    public void attach(ManagedPost saved,String markdown,List<FileData> data) {
         String category=saved.categoryId()==null?"미분류":images.category(saved.categoryId());
         var date=saved.createdAt().atZoneSameInstant(ZoneId.of("Asia/Seoul"));
         String prefix=date.getYear()+"/"+safeCategory(category)+"/"+String.format(Locale.ROOT,"%02d",date.getMonthValue())+"/";
@@ -51,7 +56,6 @@ public class PostImageService {
         TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization(){
             public void afterCompletion(int status){if(status!=STATUS_COMMITTED)for(String key:uploaded)try{storage.delete(key);}catch(Exception e){log.warn("S3 image rollback cleanup failed; manual reconciliation may be required");}}
         });
-        String markdown=post.contentMarkdown();
         for(var file:data) {
             String key=prefix+safeCategory(category)+"_"+DateTimeFormatter.ofPattern("yyyyMMddHHmmssSSS").format(Instant.ofEpochMilli(LAST_TIME.updateAndGet(last->Math.max(System.currentTimeMillis(),last+1))).atZone(ZoneId.of("Asia/Seoul")))+"."+file.extension();
             try { storage.put(key,file.bytes(),file.type());uploaded.add(key); }
@@ -61,7 +65,6 @@ public class PostImageService {
             markdown=markdown.replace(PENDING+file.id(),"/api/posts/"+saved.id()+"/images/"+file.id());
         }
         images.content(saved.id(),markdown);
-        return posts.find(saved.id(),actor);
     }
     public record Download(byte[] bytes,String type) {}
     @Transactional(readOnly=true)

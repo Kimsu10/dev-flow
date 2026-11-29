@@ -17,6 +17,36 @@ import static org.springframework.test.web.client.response.MockRestResponseCreat
 @ExtendWith(OutputCaptureExtension.class)
 class OpenAiResearchClientTest {
     private final ObjectMapper json = new ObjectMapper();
+    private String imageCall(String name,String arguments)throws Exception{
+        return json.writeValueAsString(Map.of("status","completed","output",List.of(Map.of("type","function_call","name",name,"arguments",arguments))));
+    }
+    @Test void modelChoosesImageWithABoundedStrictFunctionCallOnTheTrialModel()throws Exception{
+        var policy=org.mockito.Mockito.mock(TrialAiPolicy.class);
+        org.mockito.Mockito.when(policy.model()).thenReturn("gpt-6-luna");org.mockito.Mockito.when(policy.outputTokens()).thenReturn(2000);
+        var builder=RestClient.builder();var server=MockRestServiceServer.bindTo(builder).build();
+        server.expect(requestTo("https://api.openai.com/v1/responses"))
+            .andExpect(content().json("{\"model\":\"gpt-6-luna\",\"store\":false,\"max_output_tokens\":512,\"parallel_tool_calls\":false,\"tool_choice\":\"auto\",\"tools\":[{\"type\":\"function\",\"name\":\"create_blog_image\",\"strict\":true}]}"))
+            .andRespond(withSuccess(imageCall("create_blog_image","{\"prompt\":\"A rabbit and a goose playing in a meadow\"}"),MediaType.APPLICATION_JSON));
+        var client=new OpenAiResearchClient("test-key","expensive-admin-model",json,builder,policy);
+        assertEquals("A rabbit and a goose playing in a meadow",client.planTrialImage("Draw friends and write a story"));server.verify();
+    }
+    @Test void onlyAnExplicitModelTextOnlyDecisionSkipsImages()throws Exception{
+        var client=new OpenAiResearchClient("","unused",json,RestClient.builder());
+        String noImage=json.writeValueAsString(Map.of("status","completed","output",List.of(Map.of("type","message","content",List.of(Map.of("type","output_text","text","NO_IMAGE"))))));
+        assertNull(client.parseImagePrompt(noImage));
+        assertThrows(ApiException.class,()->client.parseImagePrompt(noImage.replace("NO_IMAGE","An ambiguous partial answer")));
+        assertThrows(ApiException.class,()->client.parseImagePrompt(noImage.replace("completed","incomplete")));
+    }
+    @Test void rejectsMalformedOrMultipleImageCallsWithoutLoggingTheirArguments(CapturedOutput output)throws Exception{
+        var client=new OpenAiResearchClient("","unused",json,RestClient.builder());
+        for(String response:List.of(imageCall("wrong_tool","{\"prompt\":\"private-image-description\"}"),
+            imageCall("create_blog_image","{\"prompt\":\"private-image-description\",\"model\":\"expensive\"}"),
+            imageCall("create_blog_image","{\"prompt\":\"\"}")))assertThrows(ApiException.class,()->client.parseImagePrompt(response));
+        var twoCalls=json.readTree(imageCall("create_blog_image","{\"prompt\":\"private-image-description\"}"));
+        ((com.fasterxml.jackson.databind.node.ArrayNode)twoCalls.path("output")).add(twoCalls.path("output").get(0).deepCopy());
+        assertThrows(ApiException.class,()->client.parseImagePrompt(json.writeValueAsString(twoCalls)));
+        assertFalse(output.getAll().contains("private-image-description"));
+    }
     @Test void distinguishesTokenExhaustionFromIncompleteResponsesAndDoesNotLogDraftText(CapturedOutput output) throws Exception {
         var client=new OpenAiResearchClient("", "unused", json,RestClient.builder());
         String incomplete=json.writeValueAsString(Map.of("status","incomplete","incomplete_details",Map.of("reason","max_output_tokens"),"usage",Map.of("output_tokens",2000,"output_tokens_details",Map.of("reasoning_tokens",1900)),"output",List.of(Map.of("text","private draft"))));

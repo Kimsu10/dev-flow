@@ -55,12 +55,35 @@ public class OpenAiResearchClient implements AiResearchClient {
     @Override public Research researchTrial(String question) {
         return request(question,trial.model(),trial.outputTokens(),true);
     }
+    @Override public Research researchTrialWithImage(String question) {
+        return request(question,trial.model(),trial.outputTokens(),true,true);
+    }
+    @Override public String planTrialImage(String question) {
+        var body=new LinkedHashMap<String,Object>();
+        body.put("model",trial.model());body.put("store",false);body.put("max_output_tokens",Math.min(512,trial.outputTokens()));
+        body.put("reasoning",Map.of("effort","low"));body.put("tool_choice","auto");body.put("parallel_tool_calls",false);
+        body.put("tools",List.of(Map.of("type","function","name","create_blog_image","strict",true,
+            "description","Create one original illustration when the user requests a drawing or an image is important to answering the request. Do not create decorative images for ordinary text-only explanations.",
+            "parameters",Map.of("type","object","properties",Map.of("prompt",Map.of("type","string","description","A concise visual description, at most 1000 characters. Describe the picture only, leaving article or story writing to the application.")),"required",List.of("prompt"),"additionalProperties",false))));
+        body.put("instructions","Decide whether this request needs one generated image. Call create_blog_image if the user asks for a picture, illustration, or a visual is necessary to answer meaningfully. Consider the full request, not keywords. Respect instructions to use only text or no images. Do not add decorative images to every article. For factual charts, real screenshots or external photographs, do not invent evidence with an illustration. Do not research or write the article here. If no image is needed, output exactly NO_IMAGE. Call at most one function.");
+        body.put("input",question);
+        return execute(body,this::parseImagePrompt);
+    }
     private Research request(String question,String selectedModel,int tokens,boolean trialRequest) {
+        return request(question,selectedModel,tokens,trialRequest,false);
+    }
+    private Research request(String question,String selectedModel,int tokens,boolean trialRequest,boolean imageAvailable) {
+        var body=requestBody(question,selectedModel,tokens,trialRequest);
+        if(imageAvailable)body.put("instructions",body.get("instructions")+" An image has already been generated separately and will be attached by the application. Complete the requested written content without claiming images are unavailable or adding placeholder image links.");
+        return execute(body,this::parse);
+    }
+    @FunctionalInterface private interface ResponseParser<T>{T parse(String response)throws Exception;}
+    private <T> T execute(Map<String,Object> body,ResponseParser<T> parser) {
         if (key.isBlank()) throw new ApiException(HttpStatus.SERVICE_UNAVAILABLE, "AI_NOT_CONFIGURED", "AI 연결이 설정되지 않았습니다.");
         try {
             String response = client.post().uri("/responses").header("Authorization", "Bearer " + key)
-                .body(requestBody(question,selectedModel,tokens,trialRequest)).retrieve().body(String.class);
-            return parse(response);
+                .body(body).retrieve().body(String.class);
+            return parser.parse(response);
         } catch (ApiException e) { throw e; }
         catch (RestClientResponseException e) {
             // Provider bodies and exception messages can contain credentials or user input.
@@ -102,7 +125,7 @@ public class OpenAiResearchClient implements AiResearchClient {
     private static ApiException unavailable() {
         return new ApiException(HttpStatus.BAD_GATEWAY, "AI_UNAVAILABLE", "AI 조사 요청을 완료하지 못했습니다. 잠시 후 다시 시도하세요.");
     }
-    Research parse(String raw) throws Exception {
+    private JsonNode completed(String raw)throws Exception {
         if (raw == null || raw.length() > 2_000_000) throw invalid("INVALID_RESPONSE_SIZE");
         JsonNode root = json.readTree(raw);
         if (!"completed".equals(root.path("status").asText())) {
@@ -113,6 +136,27 @@ public class OpenAiResearchClient implements AiResearchClient {
             }
             throw invalid("INCOMPLETE_RESPONSE");
         }
+        return root;
+    }
+    String parseImagePrompt(String raw)throws Exception {
+        JsonNode root=completed(raw);String prompt=null;StringBuilder text=new StringBuilder();
+        for(var item:root.path("output")){
+            if("function_call".equals(item.path("type").asText())){
+                if(prompt!=null || !"create_blog_image".equals(item.path("name").asText()))throw invalid("IMAGE_PLAN_NOT_VERIFIED");
+                String arguments=item.path("arguments").asText();if(arguments.length()>4000)throw invalid("IMAGE_PLAN_NOT_VERIFIED");
+                var args=json.readTree(arguments);
+                if(args==null || !args.isObject() || args.size()!=1 || !args.path("prompt").isTextual())throw invalid("IMAGE_PLAN_NOT_VERIFIED");
+                prompt=args.path("prompt").asText().strip();if(prompt.isBlank() || prompt.length()>1000)throw invalid("IMAGE_PLAN_NOT_VERIFIED");
+            }
+            if("message".equals(item.path("type").asText()))for(var part:item.path("content"))
+                if("output_text".equals(part.path("type").asText()))text.append(part.path("text").asText());
+        }
+        if(prompt!=null)return prompt;
+        if("NO_IMAGE".equals(text.toString().strip()))return null;
+        throw invalid("IMAGE_PLAN_NOT_VERIFIED");
+    }
+    Research parse(String raw) throws Exception {
+        JsonNode root=completed(raw);
         StringBuilder markdown = new StringBuilder();
         var sources = new LinkedHashMap<String, Source>();
         var searchedSources = new LinkedHashMap<String, String>();
