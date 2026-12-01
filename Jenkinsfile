@@ -239,7 +239,157 @@ pipeline {
         '''
         }
     }
-}
+
+	stage('Preserve Rollback Images') {
+            steps {
+                sh '''
+                    set -eu
+
+                    echo "===== Preserve Rollback Images ====="
+
+                    PREVIOUS_BACKEND_ID=$(docker inspect \
+                        --format '{{.Image}}' \
+                        dev-flow-backend-1)
+
+                    PREVIOUS_FRONTEND_ID=$(docker inspect \
+                        --format '{{.Image}}' \
+                        dev-flow-frontend-1)
+
+                    docker tag \
+                        "$PREVIOUS_BACKEND_ID" \
+                        "${BACKEND_IMAGE}:rollback-${BUILD_NUMBER}"
+
+                    docker tag \
+                        "$PREVIOUS_FRONTEND_ID" \
+                        "${FRONTEND_IMAGE}:rollback-${BUILD_NUMBER}"
+
+                    echo "Rollback Images Preserved: SUCCESS"
+                '''
+            }
+        }
+
+        stage('Deploy') {
+            steps {
+                sh '''
+                    set -eu
+
+                    echo "===== DevFlow Deployment ====="
+                    echo "Deploying Version: $IMAGE_TAG"
+
+                    docker compose \
+                        -p "$COMPOSE_PROJECT" \
+                        --env-file "$DEPLOY_ENV_FILE" \
+                        up -d \
+                        --no-build \
+                        --no-deps \
+                        --pull never \
+                        --force-recreate \
+                        backend frontend
+
+                    echo "===== Container Status ====="
+
+                    docker compose \
+                        -p "$COMPOSE_PROJECT" \
+                        --env-file "$DEPLOY_ENV_FILE" \
+                        ps
+
+                    echo "Deployment: SUCCESS"
+                '''
+            }
+        }
+
+        stage('Health Check') {
+            steps {
+                sh '''
+                    set -eu
+
+                    echo "===== DevFlow Health Check ====="
+
+                    for attempt in $(seq 1 30); do
+
+                        echo "Health Check Attempt: $attempt / 30"
+
+                        RESPONSE=$(docker exec dev-flow-frontend-1 \
+                            wget -q -T 3 -O - \
+                            http://127.0.0.1/api/health \
+                            2>/dev/null || true)
+
+                        if echo "$RESPONSE" | grep -Eq '"status"[[:space:]]*:[[:space:]]*"UP"' \
+                            && echo "$RESPONSE" | grep -Eq '"database"[[:space:]]*:[[:space:]]*"UP"'; then
+
+                            echo "$RESPONSE"
+                            echo "Application Health Check: SUCCESS"
+                            exit 0
+                        fi
+
+                        sleep 5
+
+                    done
+
+                    echo "Application Health Check: FAILED"
+                    exit 1
+                '''
+            }
+        }
+
+        stage('Save Deployment Version') {
+            steps {
+                sh '''
+                    set -eu
+                    umask 077
+
+                    echo "===== Deployment Verification ====="
+
+                    STATE_FILE="$DEPLOY_STATE_DIR/previous-${BUILD_NUMBER}.env"
+
+                    PREVIOUS_POSTGRES_ID=$(sed -n 's/^POSTGRES_ID=//p' "$STATE_FILE")
+
+                    CURRENT_POSTGRES_ID=$(docker inspect \
+                        --format '{{.Id}}' \
+                        dev-flow-postgres-1)
+
+                    test "$PREVIOUS_POSTGRES_ID" = "$CURRENT_POSTGRES_ID"
+
+                    EXPECTED_BACKEND_ID=$(docker image inspect \
+                        --format '{{.Id}}' \
+                        "${BACKEND_IMAGE}:${IMAGE_TAG}")
+
+                    EXPECTED_FRONTEND_ID=$(docker image inspect \
+                        --format '{{.Id}}' \
+                        "${FRONTEND_IMAGE}:${IMAGE_TAG}")
+
+                    CURRENT_BACKEND_ID=$(docker inspect \
+                        --format '{{.Image}}' \
+                        dev-flow-backend-1)
+
+                    CURRENT_FRONTEND_ID=$(docker inspect \
+                        --format '{{.Image}}' \
+                        dev-flow-frontend-1)
+
+                    test "$EXPECTED_BACKEND_ID" = "$CURRENT_BACKEND_ID"
+                    test "$EXPECTED_FRONTEND_ID" = "$CURRENT_FRONTEND_ID"
+
+                    CURRENT_FILE="$DEPLOY_STATE_DIR/current.env"
+
+                    printf '%s\\n' \
+                        "IMAGE_TAG=$IMAGE_TAG" \
+                        "BUILD_NUMBER=$BUILD_NUMBER" \
+                        "DEPLOYED_AT=$(date -Iseconds)" \
+                        "BACKEND_ID=$CURRENT_BACKEND_ID" \
+                        "FRONTEND_ID=$CURRENT_FRONTEND_ID" \
+                        "POSTGRES_ID=$CURRENT_POSTGRES_ID" \
+                        > "${CURRENT_FILE}.tmp"
+
+                    mv "${CURRENT_FILE}.tmp" "$CURRENT_FILE"
+
+                    cat "$CURRENT_FILE"
+
+                    echo "Deployment Version Saved: SUCCESS"
+                '''
+            }
+        }
+
+    }
 
     post {
         success {
