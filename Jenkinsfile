@@ -10,30 +10,46 @@ pipeline {
         buildDiscarder(logRotator(numToKeepStr: '10'))
     }
 
+    parameters {
+        booleanParam(
+            name: 'FORCE_DEPLOY_FAILURE',
+            defaultValue: false,
+            description: 'Force deployment failure to test automatic rollback.'
+        )
+    }
+
     environment {
-	BACKEND_IMAGE = 'devflow-backend'
-	FRONTEND_IMAGE = 'devflow-frontend'	
-    
-	COMPOSE_PROJECT = 'dev-flow'
-	DEPLOY_ENV_FILE = '/etc/devflow/.env'
-	BACKUP_DIR = '/var/backups/devflow'
+    BACKEND_IMAGE = 'devflow-backend'
+    FRONTEND_IMAGE = 'devflow-frontend'
+
+    COMPOSE_PROJECT = 'dev-flow'
+    DEPLOY_ENV_FILE = '/etc/devflow/.env'
+    BACKUP_DIR = '/var/backups/devflow'
         DEPLOY_STATE_DIR = '/var/lib/devflow'
+
     }
 
     stages {
-        stage('Environment Check') {
-            steps {
+       stage('Environment Check') {
+       steps {
+                script {
+                    env.DEPLOY_STARTED = 'false'
+                    env.DEPLOY_COMPLETED = 'false'
+                    env.ROLLBACK_ALLOWED = 'false'
+                    env.ROLLBACK_STATUS = 'NOT_REQUIRED'
+                }
+
                 sh '''
                     echo "===== Jenkins Environment ====="
                     whoami
                     pwd
-
                     git --version
                     docker --version
                     docker compose version
                 '''
             }
         }
+
 
         stage('Checkout') {
             steps {
@@ -59,14 +75,18 @@ pipeline {
         }
 
         stage('Prepare Version') {
-            steps {
+        steps {
                 script {
-                    env.IMAGE_TAG = sh(
+                    env.GIT_SHA = sh(
                         script: 'git rev-parse --short=12 HEAD',
                         returnStdout: true
                     ).trim()
+
+                    env.IMAGE_TAG = "${env.GIT_SHA}-${env.BUILD_NUMBER}"
                 }
 
+                echo "Git Commit: ${env.GIT_SHA}"
+                echo "Build Number: ${env.BUILD_NUMBER}"
                 echo "Image Version: ${env.IMAGE_TAG}"
             }
         }
@@ -113,7 +133,7 @@ pipeline {
                 '''
             }
         }
-    
+
 
     stage('Deployment Precheck') {
     steps {
@@ -235,12 +255,20 @@ pipeline {
 
             cat "$STATE_FILE"
 
+        CURRENT_FILE="$DEPLOY_STATE_DIR/current.env"
+       PREVIOUS_CURRENT_FILE="$DEPLOY_STATE_DIR/previous-current-${BUILD_NUMBER}.env"
+       test -s "$CURRENT_FILE"
+       cp "$CURRENT_FILE" "${PREVIOUS_CURRENT_FILE}.tmp"
+       chmod 600 "${PREVIOUS_CURRENT_FILE}.tmp"
+       mv "${PREVIOUS_CURRENT_FILE}.tmp" "$PREVIOUS_CURRENT_FILE"
+       echo "Previous Deployment Record Saved: SUCCESS"
+
             echo "Previous Version Saved: SUCCESS"
         '''
         }
     }
 
-	stage('Preserve Rollback Images') {
+    stage('Preserve Rollback Images') {
             steps {
                 sh '''
                     set -eu
@@ -268,35 +296,174 @@ pipeline {
             }
         }
 
-        stage('Deploy') {
+            stage('Rollback Compatibility Check') {
             steps {
-                sh '''
-                    set -eu
+                script {
+                    int result = sh(
+                        returnStatus: true,
+                        script: '''
+                            set -eu
 
-                    echo "===== DevFlow Deployment ====="
-                    echo "Deploying Version: $IMAGE_TAG"
+                            echo "===== Rollback Compatibility Check ====="
 
-                    docker compose \
-                        -p "$COMPOSE_PROJECT" \
-                        --env-file "$DEPLOY_ENV_FILE" \
-                        up -d \
-                        --no-build \
-                        --no-deps \
-                        --pull never \
-                        --force-recreate \
-                        backend frontend
+                            CURRENT_FILE="$DEPLOY_STATE_DIR/current.env"
 
-                    echo "===== Container Status ====="
+                            test -r "$CURRENT_FILE"
 
-                    docker compose \
-                        -p "$COMPOSE_PROJECT" \
-                        --env-file "$DEPLOY_ENV_FILE" \
-                        ps
+                            PREVIOUS_SHA=$(sed -n 's/^GIT_SHA=//p' "$CURRENT_FILE")
 
-                    echo "Deployment: SUCCESS"
-                '''
+                            if [ -z "$PREVIOUS_SHA" ]; then
+                                PREVIOUS_SHA=$(sed -n 's/^IMAGE_TAG=//p' "$CURRENT_FILE")
+                            fi
+
+                            echo "Previous Git SHA: $PREVIOUS_SHA"
+                            echo "Current Git SHA: $GIT_SHA"
+
+                            test -n "$PREVIOUS_SHA"
+
+                            git rev-parse --verify "${PREVIOUS_SHA}^{commit}" > /dev/null
+
+                            EXPECTED_BACKEND_ID=$(sed -n 's/^BACKEND_ID=//p' "$CURRENT_FILE")
+                            EXPECTED_FRONTEND_ID=$(sed -n 's/^FRONTEND_ID=//p' "$CURRENT_FILE")
+                            EXPECTED_POSTGRES_ID=$(sed -n 's/^POSTGRES_ID=//p' "$CURRENT_FILE")
+
+                            ACTUAL_BACKEND_ID=$(docker inspect --format '{{.Image}}' dev-flow-backend-1)
+                            ACTUAL_FRONTEND_ID=$(docker inspect --format '{{.Image}}' dev-flow-frontend-1)
+                            ACTUAL_POSTGRES_ID=$(docker inspect --format '{{.Id}}' dev-flow-postgres-1)
+
+                            echo "===== Container Identity Check ====="
+
+                            test "$EXPECTED_BACKEND_ID" = "$ACTUAL_BACKEND_ID"
+                            test "$EXPECTED_FRONTEND_ID" = "$ACTUAL_FRONTEND_ID"
+                            test "$EXPECTED_POSTGRES_ID" = "$ACTUAL_POSTGRES_ID"
+
+                            echo "Container Identity Check: SUCCESS"
+
+                            echo "===== Flyway Migration Check ====="
+
+                            if ! git diff --quiet "$PREVIOUS_SHA" HEAD -- \
+                                backend/src/main/resources/db/migration/; then
+
+                                echo "Flyway migration changed."
+                                exit 1
+                            fi
+
+                            echo "Flyway Migration Check: SUCCESS"
+
+                            echo "===== Deployment Configuration Check ====="
+
+                            if ! git diff --quiet "$PREVIOUS_SHA" HEAD -- \
+                                compose.yaml \
+                                backend/src/main/resources/application.yml \
+                                backend/Dockerfile \
+                                frontend/Dockerfile \
+                                frontend/nginx.conf; then
+
+                                echo "Deployment configuration changed."
+                                exit 1
+                            fi
+
+				echo "Deployment Configuration Check: SUCCESS"
+
+		echo "===== Environment File Check ====="
+
+			set +x
+
+			EXPECTED_ENV_HASH=$(sed -n 's/^ENV_FILE_HASH=//p' "$CURRENT_FILE")
+			ACTUAL_ENV_HASH=$(sha256sum "$DEPLOY_ENV_FILE")
+			ACTUAL_ENV_HASH=${ACTUAL_ENV_HASH%% *}
+
+			if [ -z "$EXPECTED_ENV_HASH" ] || [ "$EXPECTED_ENV_HASH" != "$ACTUAL_ENV_HASH" ]; then
+			echo "Environment file changed or hash is missing."
+			exit 1
+			fi
+
+			set -x
+
+			echo "Environment File Check: SUCCESS"
+			echo "Rollback Compatibility Check: SUCCESS"
+                        '''
+                    )
+
+                    if (result == 0) {
+                        env.ROLLBACK_ALLOWED = 'true'
+                        echo 'Rollback compatibility checks passed.'
+                    } else {
+                        env.ROLLBACK_ALLOWED = 'false'
+                        error('Rollback compatibility could not be verified.')
+                    }
+                }
             }
         }
+
+    stage('Deploy') {
+    steps {
+        script {
+            if (env.ROLLBACK_ALLOWED != 'true') {
+                error('Deployment blocked: rollback compatibility not verified.')
+            }
+
+            env.DEPLOY_STARTED = 'true'
+
+            echo "DEPLOY_STARTED: ${env.DEPLOY_STARTED}"
+            echo "ROLLBACK_ALLOWED: ${env.ROLLBACK_ALLOWED}"
+        }
+
+        sh '''
+            set -eu
+
+            echo "===== DevFlow Deployment ====="
+            echo "Deploying Version: $IMAGE_TAG"
+
+	    echo "===== Environment File Recheck ====="
+
+		set +x
+
+		EXPECTED_ENV_HASH=$(sed -n 's/^ENV_FILE_HASH=//p' "$DEPLOY_STATE_DIR/previous-current-${BUILD_NUMBER}.env")
+		ACTUAL_ENV_HASH=$(sha256sum "$DEPLOY_ENV_FILE")
+		ACTUAL_ENV_HASH=${ACTUAL_ENV_HASH%% *}
+
+		if [ -z "$EXPECTED_ENV_HASH" ] || [ "$EXPECTED_ENV_HASH" != "$ACTUAL_ENV_HASH" ]; then
+		echo "Environment file changed before deployment."
+		exit 1
+		fi
+
+	        set -x
+
+	    echo "Environment File Recheck: SUCCESS"
+
+	    docker compose \
+                -p "$COMPOSE_PROJECT" \
+                --env-file "$DEPLOY_ENV_FILE" \
+                up -d --no-build --no-deps --pull never --force-recreate \
+                backend frontend
+
+            echo "===== Container Status ====="
+
+            docker compose \
+                -p "$COMPOSE_PROJECT" \
+                --env-file "$DEPLOY_ENV_FILE" \
+                ps
+
+            echo "Deployment Command: SUCCESS"
+        '''
+    }
+    }
+
+        stage('Rollback Failure Simulation') {
+            when {
+                expression {
+                    return params.FORCE_DEPLOY_FAILURE
+                }
+            }
+
+            steps {
+                echo '===== Rollback Failure Simulation ====='
+
+                error('Intentional deployment failure for rollback testing.')
+            }
+        }
+
 
         stage('Health Check') {
             steps {
@@ -369,24 +536,51 @@ pipeline {
                     test "$EXPECTED_BACKEND_ID" = "$CURRENT_BACKEND_ID"
                     test "$EXPECTED_FRONTEND_ID" = "$CURRENT_FRONTEND_ID"
 
-                    CURRENT_FILE="$DEPLOY_STATE_DIR/current.env"
+		echo "===== Deployment Environment Verification ====="
 
-                    printf '%s\\n' \
-                        "IMAGE_TAG=$IMAGE_TAG" \
-                        "BUILD_NUMBER=$BUILD_NUMBER" \
-                        "DEPLOYED_AT=$(date -Iseconds)" \
-                        "BACKEND_ID=$CURRENT_BACKEND_ID" \
-                        "FRONTEND_ID=$CURRENT_FRONTEND_ID" \
-                        "POSTGRES_ID=$CURRENT_POSTGRES_ID" \
-                        > "${CURRENT_FILE}.tmp"
+			set +x
 
-                    mv "${CURRENT_FILE}.tmp" "$CURRENT_FILE"
+			EXPECTED_ENV_HASH=$(sed -n 's/^ENV_FILE_HASH=//p' "$DEPLOY_STATE_DIR/previous-current-${BUILD_NUMBER}.env")
+			ACTUAL_ENV_HASH=$(sha256sum "$DEPLOY_ENV_FILE")
+			ACTUAL_ENV_HASH=${ACTUAL_ENV_HASH%% *}
 
-                    cat "$CURRENT_FILE"
+			if [ -z "$EXPECTED_ENV_HASH" ] || [ "$EXPECTED_ENV_HASH" != "$ACTUAL_ENV_HASH" ]; then
+			    echo "Environment file changed during deployment."
+			    exit 1
+			fi
 
-                    echo "Deployment Version Saved: SUCCESS"
+		echo "Deployment Environment Verification: SUCCESS"
+
+			CURRENT_FILE="$DEPLOY_STATE_DIR/current.env"
+
+			printf '%s\\n' \
+			    "IMAGE_TAG=$IMAGE_TAG" \
+			    "GIT_SHA=$GIT_SHA" \
+			    "BUILD_NUMBER=$BUILD_NUMBER" \
+			    "DEPLOYED_AT=$(date -Iseconds)" \
+			    "BACKEND_ID=$CURRENT_BACKEND_ID" \
+			    "FRONTEND_ID=$CURRENT_FRONTEND_ID" \
+			    "POSTGRES_ID=$CURRENT_POSTGRES_ID" \
+			    "ENV_FILE_HASH=$EXPECTED_ENV_HASH" \
+			    > "${CURRENT_FILE}.tmp"
+
+			chmod 600 "${CURRENT_FILE}.tmp"
+
+			mv "${CURRENT_FILE}.tmp" "$CURRENT_FILE"
+
+			set -x
+
+			sed '/^ENV_FILE_HASH=/d' "$CURRENT_FILE"
+
+			echo "Deployment Version Saved: SUCCESS"
+
                 '''
-            }
+               script {
+                    env.DEPLOY_COMPLETED = 'true'
+                    echo "DEPLOY_COMPLETED: ${env.DEPLOY_COMPLETED}"
+                }
+
+        }
         }
 
     }
@@ -397,12 +591,213 @@ pipeline {
             echo "Image Version: ${env.IMAGE_TAG}"
         }
 
-        failure {
-            echo 'DevFlow CI pipeline failed.'
+    failure {
+    echo 'DevFlow CI/CD pipeline failed.'
+
+    script {
+        if (
+            env.DEPLOY_STARTED == 'true' &&
+            env.DEPLOY_COMPLETED == 'false' &&
+            env.ROLLBACK_ALLOWED == 'true'
+        ) {
+            env.ROLLBACK_STATUS = 'IN_PROGRESS'
+
+            echo 'Automatic rollback started.'
+
+            int rollbackResult = sh(
+                returnStatus: true,
+                script: '''
+                    set -eu
+
+                    echo "===== Automatic Rollback ====="
+
+                    STATE_FILE="$DEPLOY_STATE_DIR/previous-${BUILD_NUMBER}.env"
+
+                    test -s "$STATE_FILE"
+
+                    EXPECTED_BACKEND_ID=$(sed -n 's/^PREVIOUS_BACKEND_ID=//p' "$STATE_FILE")
+                    EXPECTED_FRONTEND_ID=$(sed -n 's/^PREVIOUS_FRONTEND_ID=//p' "$STATE_FILE")
+                    EXPECTED_POSTGRES_ID=$(sed -n 's/^POSTGRES_ID=//p' "$STATE_FILE")
+
+                    ROLLBACK_TAG="rollback-${BUILD_NUMBER}"
+
+                    echo "Rollback Tag: $ROLLBACK_TAG"
+
+                    echo "===== Rollback Image Verification ====="
+
+                    ACTUAL_BACKEND_ID=$(docker image inspect \
+                        --format '{{.Id}}' \
+                        "${BACKEND_IMAGE}:${ROLLBACK_TAG}")
+
+                    ACTUAL_FRONTEND_ID=$(docker image inspect \
+                        --format '{{.Id}}' \
+                        "${FRONTEND_IMAGE}:${ROLLBACK_TAG}")
+
+                    test "$EXPECTED_BACKEND_ID" = "$ACTUAL_BACKEND_ID"
+                    test "$EXPECTED_FRONTEND_ID" = "$ACTUAL_FRONTEND_ID"
+
+                    echo "Rollback Image Verification: SUCCESS"
+
+                    echo "===== PostgreSQL Verification ====="
+
+                    CURRENT_POSTGRES_ID=$(docker inspect \
+                        --format '{{.Id}}' \
+                        dev-flow-postgres-1)
+
+                    test "$EXPECTED_POSTGRES_ID" = "$CURRENT_POSTGRES_ID"
+
+                    echo "PostgreSQL Verification: SUCCESS"
+
+
+		    echo "===== Rollback Environment File Check ====="
+
+			set +x
+
+			EXPECTED_ENV_HASH=$(sed -n 's/^ENV_FILE_HASH=//p' "$DEPLOY_STATE_DIR/previous-current-${BUILD_NUMBER}.env")
+			ACTUAL_ENV_HASH=$(sha256sum "$DEPLOY_ENV_FILE")
+			ACTUAL_ENV_HASH=${ACTUAL_ENV_HASH%% *}
+
+			if [ -z "$EXPECTED_ENV_HASH" ] || [ "$EXPECTED_ENV_HASH" != "$ACTUAL_ENV_HASH" ]; then
+			echo "Environment file changed. Automatic rollback blocked."
+			exit 1
+			fi
+
+			set -x
+
+		    echo "Rollback Environment File Check: SUCCESS"
+
+
+
+                    echo "===== Restore Previous Containers ====="
+
+                    IMAGE_TAG="$ROLLBACK_TAG" docker compose \
+                        -p "$COMPOSE_PROJECT" \
+                        --env-file "$DEPLOY_ENV_FILE" \
+                        up -d --no-build --no-deps --pull never --force-recreate \
+                        backend frontend
+
+                    echo "Rollback Deployment Command: SUCCESS"
+
+                    echo "===== Rollback Health Check ====="
+                    HEALTHY=false
+                    for attempt in $(seq 1 30); do
+
+                        echo "Rollback Health Check: $attempt / 30"
+                        RESPONSE=$(docker exec dev-flow-frontend-1 \
+                            wget -q -T 3 -O - \
+                            http://127.0.0.1/api/health \
+                            2>/dev/null || true)
+
+                        if echo "$RESPONSE" | grep -Eq '"status"[[:space:]]*:[[:space:]]*"UP"' \
+                            && echo "$RESPONSE" | grep -Eq '"database"[[:space:]]*:[[:space:]]*"UP"'; then
+                            echo "$RESPONSE"
+                            HEALTHY=true
+                            break
+                        fi
+                        sleep 5
+                    done
+
+                    if [ "$HEALTHY" != "true" ]; then
+                        echo "Rollback Health Check: FAILED"
+                        exit 1
+                    fi
+
+                    echo "Rollback Health Check: SUCCESS"
+
+                    echo "===== Rollback Container Verification ====="
+
+                    RESTORED_BACKEND_ID=$(docker inspect \
+                        --format '{{.Image}}' \
+                        dev-flow-backend-1)
+
+                    RESTORED_FRONTEND_ID=$(docker inspect \
+                        --format '{{.Image}}' \
+                        dev-flow-frontend-1)
+
+                    RESTORED_POSTGRES_ID=$(docker inspect \
+                        --format '{{.Id}}' \
+                        dev-flow-postgres-1)
+
+                    test "$EXPECTED_BACKEND_ID" = "$RESTORED_BACKEND_ID"
+                    test "$EXPECTED_FRONTEND_ID" = "$RESTORED_FRONTEND_ID"
+                    test "$EXPECTED_POSTGRES_ID" = "$RESTORED_POSTGRES_ID"
+                    echo "Rollback Container Verification: SUCCESS"
+
+                    echo "===== Restore Previous Deployment Record ====="
+
+                    CURRENT_FILE="$DEPLOY_STATE_DIR/current.env"
+                    PREVIOUS_CURRENT_FILE="$DEPLOY_STATE_DIR/previous-current-${BUILD_NUMBER}.env"
+                    test -s "$PREVIOUS_CURRENT_FILE"
+                    umask 077
+                    cp "$PREVIOUS_CURRENT_FILE" "${CURRENT_FILE}.tmp"
+                    chmod 600 "${CURRENT_FILE}.tmp"
+                    mv "${CURRENT_FILE}.tmp" "$CURRENT_FILE"
+                    echo "Previous Deployment Record Restored: SUCCESS"
+
+                    echo "===== Automatic Rollback: SUCCESS ====="
+
+
+                '''
+            )
+
+            if (rollbackResult == 0) {
+                env.ROLLBACK_STATUS = 'SUCCESS'
+
+                echo 'Automatic rollback completed successfully.'
+                echo 'Previous application version restored.'
+                echo 'Original deployment failure remains recorded.'
+            } else {
+                env.ROLLBACK_STATUS = 'FAILED'
+
+                echo 'Automatic rollback failed.'
+                echo 'Manual recovery required.'
+            }
+        } else {
+            env.ROLLBACK_STATUS = 'SKIPPED'
+
+            echo 'Automatic rollback skipped.'
+            echo "DEPLOY_STARTED: ${env.DEPLOY_STARTED}"
+            echo "DEPLOY_COMPLETED: ${env.DEPLOY_COMPLETED}"
+            echo "ROLLBACK_ALLOWED: ${env.ROLLBACK_ALLOWED}"
         }
 
-        always {
-            echo 'DevFlow CI pipeline finished.'
+
+    }
+}
+
+aborted {
+    echo 'DevFlow CI/CD pipeline aborted.'
+
+    script {
+        if (env.DEPLOY_STARTED == 'true' &&
+            env.DEPLOY_COMPLETED != 'true') {
+
+            env.ROLLBACK_STATUS = 'MANUAL_RECOVERY_REQUIRED'
+
+            echo 'Deployment was interrupted.'
+            echo 'Container and deployment state verification required.'
+            echo 'Manual recovery required.'
+
+        } else {
+            env.ROLLBACK_STATUS = 'NOT_REQUIRED'
+
+            echo 'No incomplete deployment detected.'
         }
+    }
+}
+
+
+cleanup {
+    echo '===== Pipeline Final Status ====='
+
+        echo "Build Result: ${currentBuild.currentResult}"
+        echo "Image Version: ${env.IMAGE_TAG}"
+        echo "DEPLOY_STARTED: ${env.DEPLOY_STARTED}"
+        echo "DEPLOY_COMPLETED: ${env.DEPLOY_COMPLETED}"
+        echo "ROLLBACK_ALLOWED: ${env.ROLLBACK_ALLOWED}"
+        echo "ROLLBACK_STATUS: ${env.ROLLBACK_STATUS}"
+
+        echo 'DevFlow CI/CD pipeline finished.'
+    }
     }
 }
