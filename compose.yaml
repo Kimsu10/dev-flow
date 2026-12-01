@@ -20,7 +20,7 @@ services:
       retries: 10
 
   backend:
-    image: devflow-backend:local
+    image: devflow-backend:${IMAGE_TAG:-local}
     build:
       context: ./backend
       dockerfile: Dockerfile
@@ -61,16 +61,16 @@ services:
       TEST_USER_DAILY_AI_IMAGES: ${TEST_USER_DAILY_AI_IMAGES:-5}
 
     volumes:
-      - ${HOME}/.aws/config:/home/kimsu10/.aws/config:ro
-      - ${HOME}/.local/bin/aws_signing_helper:/home/kimsu10/.local/bin/aws_signing_helper:ro
-      - ${HOME}/.local/share/devflow-ca/devflow.crt:/home/kimsu10/.local/share/devflow-ca/devflow.crt:ro
-      - ${HOME}/.local/share/devflow-ca/devflow.key:/home/kimsu10/.local/share/devflow-ca/devflow.key:ro
+      - ${DEVFLOW_HOST_HOME:?Set DEVFLOW_HOST_HOME}/.aws/config:/home/kimsu10/.aws/config:ro
+      - ${DEVFLOW_HOST_HOME:?Set DEVFLOW_HOST_HOME}/.local/bin/aws_signing_helper:/home/kimsu10/.local/bin/aws_signing_helper:ro
+      - ${DEVFLOW_HOST_HOME:?Set DEVFLOW_HOST_HOME}/.local/share/devflow-ca/devflow.crt:/home/kimsu10/.local/share/devflow-ca/devflow.crt:ro
+      - ${DEVFLOW_HOST_HOME:?Set DEVFLOW_HOST_HOME}/.local/share/devflow-ca/devflow.key:/home/kimsu10/.local/share/devflow-ca/devflow.key:ro
 
     expose:
       - "8080"
 
   frontend:
-    image: devflow-frontend:local
+    image: devflow-frontend:${IMAGE_TAG:-local}
     build:
       context: ./frontend
       dockerfile: Dockerfile
