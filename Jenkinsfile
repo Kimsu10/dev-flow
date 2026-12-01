@@ -10,6 +10,11 @@ pipeline {
         buildDiscarder(logRotator(numToKeepStr: '10'))
     }
 
+    environment {
+        BACKEND_IMAGE = 'devflow-backend'
+        FRONTEND_IMAGE = 'devflow-frontend'
+    }
+
     stages {
         stage('Environment Check') {
             steps {
@@ -48,10 +53,57 @@ pipeline {
             }
         }
 
-        stage('Docker Check') {
+        stage('Prepare Version') {
+            steps {
+                script {
+                    env.IMAGE_TAG = sh(
+                        script: 'git rev-parse --short=12 HEAD',
+                        returnStdout: true
+                    ).trim()
+                }
+
+                echo "Image Version: ${env.IMAGE_TAG}"
+            }
+        }
+
+        stage('Backend Test & Build') {
             steps {
                 sh '''
-                    docker ps
+                    docker build \
+                        --progress=plain \
+                        --no-cache-filter build \
+                        -t "${BACKEND_IMAGE}:${IMAGE_TAG}" \
+                        ./backend
+                '''
+            }
+        }
+
+        stage('Frontend Test & Build') {
+            steps {
+                sh '''
+                    docker build \
+                        --progress=plain \
+                        --no-cache-filter build \
+                        -t "${FRONTEND_IMAGE}:${IMAGE_TAG}" \
+                        ./frontend
+                '''
+            }
+        }
+
+        stage('Image Verification') {
+            steps {
+                sh '''
+                    echo "===== Backend Image ====="
+                    docker image inspect \
+                        "${BACKEND_IMAGE}:${IMAGE_TAG}" \
+                        --format '{{.Id}}'
+
+                    echo "===== Frontend Image ====="
+                    docker image inspect \
+                        "${FRONTEND_IMAGE}:${IMAGE_TAG}" \
+                        --format '{{.Id}}'
+
+                    echo "===== Docker Images ====="
                     docker images
                 '''
             }
@@ -60,15 +112,16 @@ pipeline {
 
     post {
         success {
-            echo 'DevFlow pipeline succeeded.'
+            echo 'DevFlow CI pipeline succeeded.'
+            echo "Image Version: ${env.IMAGE_TAG}"
         }
 
         failure {
-            echo 'DevFlow pipeline failed.'
+            echo 'DevFlow CI pipeline failed.'
         }
 
         always {
-            echo 'DevFlow pipeline finished.'
+            echo 'DevFlow CI pipeline finished.'
         }
     }
 }

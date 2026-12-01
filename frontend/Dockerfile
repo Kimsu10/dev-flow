@@ -10,6 +10,10 @@ RUN npm ci
 
 COPY . .
 
+# Run tests
+RUN npm run test
+
+# Build application
 RUN npm run build
 
 # Stage 2: Runtime

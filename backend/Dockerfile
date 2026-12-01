@@ -12,6 +12,10 @@ RUN chmod +x gradlew
 
 COPY src ./src
 
+# Run tests
+RUN ./gradlew test --no-daemon
+
+# Build application
 RUN ./gradlew bootJar --no-daemon
 
 # Stage 2: Runtime
