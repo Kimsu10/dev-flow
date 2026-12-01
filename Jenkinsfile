@@ -113,7 +113,7 @@ pipeline {
                 '''
             }
         }
-    }
+    
 
     stage('Deployment Precheck') {
     steps {
@@ -239,6 +239,7 @@ pipeline {
         '''
         }
     }
+}
 
     post {
         success {
